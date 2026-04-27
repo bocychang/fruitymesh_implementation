@@ -2807,13 +2807,13 @@ joinMeBufferPacket* Node::DetermineBestClusterAsMaster()
 //Connect to big clusters but big clusters must connect nodes that are not able 
 u32 Node::CalculateClusterScoreAsMaster(const joinMeBufferPacket& packet) const
 {
-    // if(1) return 0;
+    if(1) return 0;
     //new test if slave node id > now node id return 0; 
     //if (packet.payload.sender < configuration.nodeId) return 0;    
     // if (packet.payload.sender != 5 && packet.payload.sender != 6) return 0; 
     // if (packet.payload.sender != 3 && packet.payload.sender != 4) return 0;  
     // if (packet.payload.sender != 1)  return 0; 
-    if (packet.payload.sender != 2)  return 0; 
+    // if (packet.payload.sender != 2)  return 0; 
     // if (packet.payload.sender != 3)  return 0; 
     // if (packet.payload.sender != 4)  return 0; 
     // if (packet.payload.sender != 5)  return 0; 
@@ -3298,6 +3298,10 @@ void Node::TimerEventHandler(u16 passedTimeDs)
         //trace("GS->caltick : %d",GS->caltick);
         trace("caltick : %u" EOL, GS->caltick);
         trace("timesynce : %u" EOL, GS->inittimeSinceSyncTime);
+        // BlueSync: Show drift estimation status
+        trace("BlueSync drift: %d ppm, active: %u" EOL,
+              GS->timeManager.GetDriftPpm(),
+              GS->timeManager.IsDriftCompensationActive() ? 1 : 0);
     }
     
 

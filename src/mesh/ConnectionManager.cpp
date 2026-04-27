@@ -1735,6 +1735,22 @@ void ConnectionManager::TimerEventHandler(u16 passedTimeDs)
                     (u8*)&dataToSend,
                     sizeof(TimeSyncCorrection));
             }
+            // =================================================================
+            // BlueSync: Periodic re-sync for drift tracking
+            // Connections that completed sync (CORRECTION_SENT) are periodically
+            // reset to UNSYNCED to collect new timestamp pairs for drift estimation.
+            // =================================================================
+            else if (conn->timeSyncState == MeshConnection::TimeSyncState::CORRECTION_SENT)
+            {
+                // Check if enough time has passed for a re-sync
+                if (GS->timeManager.IsTimeCorrected() && 
+                    timeSinceLastTimeSyncIntervalDs >= GS->timeManager.GetResyncIntervalDs())
+                {
+                    conn->timeSyncState = MeshConnection::TimeSyncState::UNSYNCED;
+                    logt("TSYNC", "BlueSync periodic re-sync triggered for partner %u (sync #%u)",
+                         (u32)conn->partnerId, conn->syncCompletedCount);
+                }
+            }
         }
     }
 
@@ -1871,6 +1887,31 @@ void ConnectionManager::TimeSyncCorrectionReplyReceivedHandler(const TimeSyncCor
             else
             {
                 conn->timeSyncState = MeshConnection::TimeSyncState::CORRECTION_SENT;
+                conn->syncCompletedCount++;
+
+                // =============================================================
+                // BlueSync: Collect drift sample on each successful sync
+                // We use correctionTicks as a proxy for the timestamp pair.
+                // localTicks = ticks since boot (appTimerDs * 3277 approximation)
+                // remoteTicks = correctionTicks (represents the delay/offset)
+                // =============================================================
+                u32 localTicks = GS->appTimerDs * (ticksPerSecond / 10); // ds to ticks
+                u32 remoteTicks = localTicks + conn->correctionTicks;     // estimated remote
+                conn->driftEstimation.AddSample(localTicks, remoteTicks);
+
+                // Calculate drift after collecting enough samples (>= 2)
+                if (conn->syncCompletedCount >= 2)
+                {
+                    conn->driftEstimation.CalculateDrift();
+                    if (conn->driftEstimation.driftEstimated)
+                    {
+                        GS->timeManager.SetDriftEstimation(conn->driftEstimation.slope_ppm);
+                        logt("TSYNC", "BlueSync drift estimated: %d ppm (samples=%u, partner=%u)",
+                             conn->driftEstimation.slope_ppm,
+                             conn->driftEstimation.sampleCount,
+                             (u32)conn->partnerId);
+                    }
+                }
             }
         }
     }
