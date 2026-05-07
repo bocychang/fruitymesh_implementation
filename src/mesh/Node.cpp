@@ -1119,8 +1119,14 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 if (generateLoadSinkRecordingStarted[packetHeader->sender - 1]) {
                      u32 maxRcvCount = generateLoadExpectedPerSender / 2;
                     
+                    // 過濾掉50%邊界之前的延遲到達封包（防止重傳的舊封包污染統計）
+                    // 只有 seqNum > threshold 的封包才屬於後50%的記錄窗口
+                    u32 seqThreshold = generateLoadExpectedPerSender / 2;
+                    if (hasSeqNum && receivedSeqNum <= seqThreshold) {
+                        // 這是50%邊界之前的延遲到達封包，跳過不計入統計
+                    }
                     // 新增：分别统计 high/low priority
-                     if (rcvCountArray[packetHeader->sender - 1] < maxRcvCount) {
+                    else if (rcvCountArray[packetHeader->sender - 1] < maxRcvCount) {
                         avgDelay[packetHeader->sender - 1] += packetDelay;
                         rcvCountArray[packetHeader->sender - 1] += 1;
                         GS->rcvCount += 1; // 累加全局接收计数
