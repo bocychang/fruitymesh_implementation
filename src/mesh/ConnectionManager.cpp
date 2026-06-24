@@ -50,6 +50,11 @@
 #include <CherrySim.h>
 #endif
 
+static bool IsGenerateLoadChunkAction(u8 actionType)
+{
+    return actionType == 5 || actionType == 30;
+}
+
 //When data is received, it is first processed until packets are available, once these have undergone some basic
 //checks, they are considered Messages that are then dispatched to the node and modules
 
@@ -520,7 +525,7 @@ ErrorType ConnectionManager::SendMeshMessageInternal(u8* data, u16 dataLength, b
         }
         else {
             /*  //new
-            if(outPacket->actionType==5 && receiverConn.GetPartnerId() != GS->node.parent)
+            if(IsGenerateLoadChunkAction(outPacket->actionType) && receiverConn.GetPartnerId() != GS->node.parent)
             {
                 trace("parent: %d partnerid: %d\n" EOL, GS->node.parent, receiverConn.GetPartnerId());//test
                 //err = ErrorType::INTERNAL;
@@ -613,7 +618,7 @@ ErrorTypeUnchecked ConnectionManager::SendModuleActionMessage(MessageType messag
     u32 packetgenerateTime = GS->delaytimer;
 
     //new
-    if (actionType == 5) //GENERATE_LOAD_CHUNK
+    if (IsGenerateLoadChunkAction(actionType))
     {
         outPacket->DirectionSet = false;
         outPacket->Currdirection = 0;
@@ -671,7 +676,7 @@ bool ConnectionManager::BroadcastMeshPacket(u8* data, u16 dataLength, bool relia
         if (conn.handles[i].IsHandshakeDone() == false) continue;
 
         //new
-        if(outPacket->actionType==5 && conn.handles[i].GetPartnerId() != GS->node.parent) continue;
+        if(IsGenerateLoadChunkAction(outPacket->actionType) && conn.handles[i].GetPartnerId() != GS->node.parent) continue;
 
         if (packetHeader->receiver == NODE_ID_ANYCAST_THEN_BROADCAST) {
             packetHeader->receiver = NODE_ID_BROADCAST;
@@ -886,7 +891,7 @@ void ConnectionManager::BroadcastMeshData(const BaseConnection* ignoreConnection
             if (conn.handles[i] && conn.handles[i].GetConnection() != ignoreConnection) {
 
                 //new There's no need to broadcast; just send the packet to the root.
-                if (outPacket->actionType == 5 && conn.handles[i].GetPartnerId() != GS->node.parent) continue; 
+                if (IsGenerateLoadChunkAction(outPacket->actionType) && conn.handles[i].GetPartnerId() != GS->node.parent) continue;
 
                 sendData->characteristicHandle = ((MeshConnection*)conn.handles[i].GetConnection())->partnerWriteCharacteristicHandle;
                 ((MeshConnection*)conn.handles[i].GetConnection())->SendData(sendData, data);

@@ -177,6 +177,7 @@ private:
             COLLECT_MIXED_DATA = 25,
             TRANSMIT_MIXED_HIGH_COUNT = 26,
             TRANSMIT_MIXED_LOW_COUNT = 27,
+            GENERATE_LOAD_MEDIUM_CHUNK = 30,
             TRANSMIT_MIXED_HIGH_ACTUAL = 28,  // 實際發送數（包含重傳）
             TRANSMIT_MIXED_LOW_ACTUAL = 29,   // 實際發送數（包含重傳）
         };
@@ -358,6 +359,14 @@ private:
             u8 requestHandle;        // 請求句柄（乘數），範圍 0-255
         };
 
+        struct GenerateLoadMediumMessage{
+            NodeId target;
+            u8 size;
+            u16 amount;
+            u8 timeBetweenMessagesDs;
+            u8 requestHandle;
+        };
+
 #pragma pack(pop)
         //State for straggered connection interval updates
         u16 connUpdateIntervalMs = 0;
@@ -369,6 +378,7 @@ private:
         u8 generateLoadTimeSinceLastMessageDs = 0;
         u8 generateLoadPayloadSize = 0;
         u8 generateLoadRequestHandle = 0;
+        bool generateLoadMediumMode = false;
          u8 generateLoadPriority = 3; // Default to LOW priority (DeliveryPriority::LOW = 3)
         bool generateLoadWithPriorityFlag = false; // 标记是否使用 gen_load_prio 命令
 

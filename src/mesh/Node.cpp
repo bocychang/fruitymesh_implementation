@@ -884,7 +884,45 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     payloadLength, sizeof(GenerateLoadMixedMessage));
 
                 // 檢查是否為隨機比例模式（使用特殊 requestHandle=0xFC）
-                if (packet->requestHandle == 0xFC && payloadLength >= sizeof(GenerateLoadRandomRatioMessage)) {
+                if (packet->requestHandle == 0xFB && payloadLength >= sizeof(GenerateLoadMediumMessage)) {
+                    GenerateLoadMediumMessage const * message = (GenerateLoadMediumMessage const *)packet->data;
+                    u8 multiplier = message->requestHandle;
+                    if (multiplier == 0) multiplier = 1;
+
+                    generateLoadTarget = message->target;
+                    generateLoadPayloadSize = message->size;
+                    generateLoadMessagesLeft = message->amount * multiplier;
+                    generateLoadTimeBetweenMessagesDs = message->timeBetweenMessagesDs;
+                    generateLoadRequestHandle = 0;
+                    generateLoadPriority = 2;
+                    generateLoadWithPriorityFlag = false;
+                    generateLoadMediumMode = true;
+                    generateLoadMixedMode = false;
+                    generateLoadRandomRatioMode = false;
+
+                    generateLoadTotalMessages = message->amount * multiplier;
+                    generateLoadSentCount = 0;
+                    generateLoadRecordingStarted = false;
+                    generateLoadHighSent = 0;
+                    generateLoadLowSent = 0;
+                    generateLoadHighActualSent = 0;
+                    generateLoadLowActualSent = 0;
+
+                    GS->CollsndCount = 0;
+                    GS->MultipleCount = 0;
+                    GS->MultipleUnit = multiplier;
+
+                    trace("DEBUG: multi_generate_load_medium - MultipleUnit=%u, amount=%u, requestHandle=%u" EOL,
+                        GS->MultipleUnit, message->amount, multiplier);
+
+                    logt("NODE", "Generating MEDIUM load. Target: %u size: %u amount: %u interval: %u requestHandle: %u",
+                        message->target,
+                        message->size,
+                        message->amount * multiplier,
+                        message->timeBetweenMessagesDs,
+                        multiplier);
+                }
+                else if (packet->requestHandle == 0xFC && payloadLength >= sizeof(GenerateLoadRandomRatioMessage)) {
                     // 隨機比例模式
                     GenerateLoadRandomRatioMessage const * message = (GenerateLoadRandomRatioMessage const *)packet->data;
                     generateLoadTarget = message->target;
@@ -897,6 +935,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     // 設定隨機比例模式參數
                     generateLoadRandomRatioMode = true;
                     generateLoadWithPriorityFlag = true;
+                    generateLoadMediumMode = false;
                     generateLoadMixedMode = false; // 清除混合交錯模式
                     generateLoadRandomHighPercentage = message->highPercentage;
                     
@@ -947,6 +986,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     // 設定混合模式參數
                     generateLoadMixedMode = true;
                     generateLoadWithPriorityFlag = true;
+                    generateLoadMediumMode = false;
                     generateLoadHighTarget = message->highAmount * multiplier;  // 乘以 multiplier
                     generateLoadLowTarget = message->lowAmount * multiplier;    // 乘以 multiplier
                     generateLoadHighSent = 0;
@@ -986,6 +1026,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     generateLoadWithPriorityFlag = true; // 设置标志
                     generateLoadMixedMode = false; // 清除混合模式
                     generateLoadRequestHandle = 0;
+                    generateLoadMediumMode = false;
 
                     GS->CollsndCount = 0;
                     GS->MultipleCount = 0;
@@ -1010,6 +1051,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     generateLoadMessagesLeft = message->amount * packet->requestHandle;
                     generateLoadTimeBetweenMessagesDs = message->timeBetweenMessagesDs;
                     generateLoadPriority = 3; // Default to LOW priority
+                    generateLoadMediumMode = false;
                     generateLoadWithPriorityFlag = false; // 清除标志
                     generateLoadMixedMode = false; // 清除混合模式
                     generateLoadRequestHandle = 0;
@@ -1052,7 +1094,8 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 );
             }
 
-            else if (packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK) {
+            else if (packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK
+                || packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_MEDIUM_CHUNK) {
                 u8 const * payload = packet->data;
                 bool payloadCorrect = true;
                 const u8 payloadLength = sendData->dataLength.GetRaw() - SIZEOF_CONN_PACKET_MODULE;
@@ -1062,8 +1105,9 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 u32 startIdx = 0;
                 u32 receivedSeqNum = 0;
                 bool hasSeqNum = false;
+                const bool isMediumChunk = packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_MEDIUM_CHUNK;
 
-                if (payloadLength > 0 && (payload[0] & 0xF0) == generateLoadPriorityMarker) {
+                if (!isMediumChunk && payloadLength > 0 && (payload[0] & 0xF0) == generateLoadPriorityMarker) {
                     hasPriorityMarker = true;
                     receivedPriority = payload[0] & 0x0F;
                     startIdx = 1;
@@ -1167,7 +1211,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 }
 
 
-                for (u32 i = 0; i < payloadLength; i++)
+                for (u32 i = startIdx; i < payloadLength; i++)
                 {
                     if (payload[i] != generateLoadMagicNumber)
                     {
@@ -2861,7 +2905,7 @@ u32 Node::CalculateClusterScoreAsMaster(const joinMeBufferPacket& packet) const
     // if (packet.payload.sender != 5 && packet.payload.sender != 6) return 0; 
     // if (packet.payload.sender != 3 && packet.payload.sender != 4) return 0;  
     // if (packet.payload.sender != 1)  return 0; 
-    // if (packet.payload.sender != 2)  return 0; 
+    if (packet.payload.sender != 2)  return 0; 
     // if (packet.payload.sender != 3)  return 0; 
     // if (packet.payload.sender != 4)  return 0; 
     // if (packet.payload.sender != 5)  return 0; 
@@ -3753,6 +3797,10 @@ void Node::TimerEventHandler(u16 passedTimeDs)
                 // }
             }
 
+            const u8 generateLoadChunkAction = generateLoadMediumMode
+                ? (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_MEDIUM_CHUNK
+                : (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK;
+
             //new
             // if(GS->MultipleUnit!=0){
             if(GS->MultipleUnit==0){
@@ -3760,7 +3808,7 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             SendModuleActionMessage(
                 MessageType::MODULE_TRIGGER_ACTION,
                 generateLoadTarget,
-                (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK,
+                generateLoadChunkAction,
                 generateLoadRequestHandle,
                 payloadBuffer,
                 generateLoadPayloadSize,
@@ -3772,7 +3820,7 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             SendModuleActionMessage(
                 MessageType::MODULE_TRIGGER_ACTION,
                 generateLoadTarget,
-                (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK,
+                generateLoadChunkAction,
                 generateLoadRequestHandle,
                 payloadBuffer,
                 generateLoadPayloadSize,
@@ -4716,6 +4764,59 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
                 return TerminalCommandHandlerReturnType::SUCCESS;
             }
 
+            if (commandArgsSize > 6 && TERMARGS(3, "multi_generate_load_medium"))
+            {
+                // action <sinkNodeId> node multi_generate_load_medium <size> <repeats> <intervalDs> {requestHandle}
+                GenerateLoadMediumMessage gltm;
+                CheckedMemset(&gltm, 0, sizeof(GenerateLoadMediumMessage));
+                gltm.target = destinationNode;
+                gltm.size = Utility::StringToU8(commandArgs[4]);
+                gltm.amount = Utility::StringToU16(commandArgs[5]);
+                gltm.timeBetweenMessagesDs = Utility::StringToU8(commandArgs[6]);
+
+                const u8 requestHandle = commandArgsSize > 7 ? Utility::StringToU8(commandArgs[7]) : 1;
+                gltm.requestHandle = requestHandle == 0 ? 1 : requestHandle;
+
+                GS->MultipleUnit = gltm.requestHandle;
+                GS->sndCount = gltm.amount * (TOTAL_NODE_NUM - 1) * gltm.requestHandle;
+                GS->rcvCount = 0;
+
+                for (int i = 0; i < TOTAL_NODE_NUM; i++)
+                {
+                    MultipleCountArray[i] = 0;
+                    CollsndCountArray[i] = 0;
+                    avgDelay[i] = 0;
+                    rcvCountArray[i] = 0;
+                    avgDelayHighPrio[i] = 0;
+                    avgDelayLowPrio[i] = 0;
+                    rcvCountHighPrio[i] = 0;
+                    rcvCountLowPrio[i] = 0;
+                    generateLoadReceivedPerSender[i] = 0;
+                    generateLoadSinkRecordingStarted[i] = false;
+                }
+
+                generateLoadExpectedPerSender = gltm.amount * gltm.requestHandle;
+
+                trace("Starting MEDIUM load: total=%u, interval=%uds, multiplier=%u" EOL,
+                    gltm.amount, gltm.timeBetweenMessagesDs, gltm.requestHandle);
+
+                for (int j = 1; j <= TOTAL_NODE_NUM; j++)
+                {
+                    if (j != destinationNode) {
+                        SendModuleActionMessage(
+                            MessageType::MODULE_TRIGGER_ACTION,
+                            j,
+                            (u8)NodeModuleTriggerActionMessages::START_GENERATE_LOAD,
+                            0xFB,
+                            (u8*)&gltm,
+                            sizeof(gltm),
+                            false
+                        );
+                    }
+                }
+                return TerminalCommandHandlerReturnType::SUCCESS;
+            }
+
             //new command: let many nodes generate load
             if (commandArgsSize > 4 && TERMARGS(3, "multi_generate_load"))
             {
@@ -5067,13 +5168,37 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
                 //  0     1    2      3
                 //action this node result
                 u32 avg = 0;
+                const u32 activeNodeCount = (TOTAL_NODE_NUM > 1) ? (TOTAL_NODE_NUM - 1) : 1;
+                const u32 expectedSendPerNode = GS->sndCount / activeNodeCount;
+                bool hasCollectedTransportStats = (GS->CollsndCount != 0 || GS->MultipleCount != 0);
+
+                if (!hasCollectedTransportStats)
+                {
+                    for (int i = 0; i < TOTAL_NODE_NUM; i++)
+                    {
+                        if (CollsndCountArray[i] != 0 || MultipleCountArray[i] != 0)
+                        {
+                            hasCollectedTransportStats = true;
+                            break;
+                        }
+                    }
+                }
+
                 GS->rcvCount = 0;
                 for (int i = 0; i < TOTAL_NODE_NUM; i++)
                 {
                     if ((i+1) != destinationNode) { //new
                         u32 temp;
                         u32 sendcount=0;
-                        sendcount = (CollsndCountArray[i]+(GS->MultipleUnit*MultipleCountArray[i]));
+                        sendcount = (CollsndCountArray[i] + (GS->MultipleUnit * MultipleCountArray[i]));
+
+                        // If no sender-side transport counters were collected yet,
+                        // fall back to configured logical send amount per sender.
+                        if (!hasCollectedTransportStats && sendcount == 0)
+                        {
+                            sendcount = expectedSendPerNode;
+                        }
+
                         if (rcvCountArray[i] == 0)
                             temp = 0;
                         else
@@ -5090,7 +5215,15 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
                // trace("Avg delay of all nodes = %u ms" EOL,  avg / (TOTAL_NODE_NUM - 1));
                 trace("MultipleCount : %u , MultipleUnit : %u , CollsndCount : %u ," EOL, GS->MultipleCount, GS->MultipleUnit, GS->CollsndCount);
                 trace("Avg delay of all nodes = %u ms" EOL,  avg / (TOTAL_NODE_NUM - 1));
-                trace("COL send count = %u, send count = %u, rcv count = %u" EOL, GS->CollsndCount+(GS->MultipleUnit*GS->MultipleCount), GS->sndCount, GS->rcvCount);
+                const u32 totalSendForPrint = hasCollectedTransportStats
+                    ? (GS->CollsndCount + (GS->MultipleUnit * GS->MultipleCount))
+                    : GS->sndCount;
+                trace("COL send count = %u, send count = %u, rcv count = %u" EOL, totalSendForPrint, GS->sndCount, GS->rcvCount);
+                if (!hasCollectedTransportStats)
+                {
+                    trace("INFO: sender transport stats not collected yet, using configured send count fallback." EOL);
+                    trace("INFO: run 'action %u node snd' before result to print actual transport send counters." EOL, destinationNode);
+                }
                 GS->rcvCount=0;
                 for (int i = 0; i < TOTAL_NODE_NUM ; i++) //  for (int i = 0; i < TOTAL_NODE_NUM - 1; i++)
                 {
