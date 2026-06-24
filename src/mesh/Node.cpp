@@ -3370,6 +3370,13 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             };
             TerminalCommandHandlerReturnType result = this->TerminalCommandHandler(args, 9);
         }
+        else if (strcmp(cmd[3], "sync_multi_generate_load_medium") == 0)
+        {
+            const char* args[] = {
+                "action", cmd[1], "node", "multi_generate_load_medium", cmd[4], cmd[5], cmd[6], cmd[7]
+            };
+            TerminalCommandHandlerReturnType result = this->TerminalCommandHandler(args, 8);
+        }
         else // Default: multi_generate_load
         {
             const char* args[] = {
@@ -4761,6 +4768,29 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
 
                 ssettime = 30;
                 delayTime = Utility::TerminalArgumentToNodeId(commandArgs[9]);
+                return TerminalCommandHandlerReturnType::SUCCESS;
+            }
+
+            if (commandArgsSize > 7 && TERMARGS(3, "sync_multi_generate_load_medium"))
+            {
+                // action <sinkNodeId> node sync_multi_generate_load_medium <size> <repeats> <intervalDs> {requestHandle} <delayTime>
+                cmd[0] = commandArgs[0];
+                cmd[1] = commandArgs[1];
+                cmd[2] = commandArgs[2];
+                cmd[3] = commandArgs[3];
+                cmd[4] = commandArgs[4];
+                cmd[5] = commandArgs[5];
+                cmd[6] = commandArgs[6];
+
+                if (commandArgsSize > 8) {
+                    cmd[7] = commandArgs[7];
+                    delayTime = Utility::TerminalArgumentToNodeId(commandArgs[8]);
+                } else {
+                    cmd[7] = "1";
+                    delayTime = Utility::TerminalArgumentToNodeId(commandArgs[7]);
+                }
+
+                ssettime = 30;
                 return TerminalCommandHandlerReturnType::SUCCESS;
             }
 
