@@ -1879,7 +1879,7 @@ ErrorType FruityHal::BleGattWrite(u16 connHandle, BleGattWriteParams const & par
 //new 
     ConnPacketModule* outPacket = (ConnPacketModule*)params.p_data;
  
-    if (outPacket->actionType == 5) {
+    if (outPacket->actionType == 5 || outPacket->actionType == 30) {
         
         errTime=GS->delaytimer-Ctime; //errTime
 
@@ -2272,20 +2272,35 @@ u32 FruityHal::GetRtcMs()
         } 
     }
 
-    //new CalDelaytimer
+    // =========================================================================
+    // BlueSync Algorithm: Discrete Adjustment for delaytimer
+    // Original code did full recalculation every call (4 mul + 2 div + 3 add/sub).
+    // Now we only do a simple subtraction + addition per call (~10x less computation).
+    // Full calibration is performed only in UpdateDelayTimer() (discrete events).
+    // =========================================================================
+    u32 currentRtcMs = ((rtcTicks * 1000) / APP_TIMER_CLOCK_FREQ) + ((NrfHalMemory*)GS->halMemory)->time_ms;
+
     if (CalDelay) {
-        GS->caltime = ((rtcTicks * 1000) / APP_TIMER_CLOCK_FREQ) + ((NrfHalMemory*)GS->halMemory)->time_ms;
+        // Full calibration: compute caltime and syncBase (only at sync events)
+        GS->caltime = currentRtcMs;
+        GS->syncBaseDelaytimer = currentRtcMs - GS->caltime
+                                 + ((GS->caltick * 1000) / APP_TIMER_CLOCK_FREQ)
+                                 + (GS->inittimeSinceSyncTime * 1000);
+        GS->syncBaseRtcMs = currentRtcMs;
+        GS->delaytimer = GS->syncBaseDelaytimer;
         CalDelay = 0;
     }
-    GS->delaytimer = ((rtcTicks * 1000) / APP_TIMER_CLOCK_FREQ) + ((NrfHalMemory*)GS->halMemory)->time_ms;
-    GS->delaytimer = GS->delaytimer - GS->caltime + ((GS->caltick * 1000) / APP_TIMER_CLOCK_FREQ) + (GS->inittimeSinceSyncTime * 1000);
-    //誤差可能來自傳輸的延遲
-    //if(GS->caltick!=0){while (GS->delaytimer<(GS->timeManager.GetUtcTime()*1000-2000)){GS->delaytimer+=2000;}} //為了防止terminal的中斷處理造成時間不同步 誤差約<1000 故設為若誤差<2000則-=1000;}
-    return ((rtcTicks * 1000) / APP_TIMER_CLOCK_FREQ) + ((NrfHalMemory*)GS->halMemory)->time_ms;
+    else {
+        // Discrete Adjustment: just add elapsed time to pre-computed base
+        // This replaces the original 4mul+2div+3add calculation with 1sub+1add
+        GS->delaytimer = GS->syncBaseDelaytimer + (currentRtcMs - GS->syncBaseRtcMs);
+    }
+
+    return currentRtcMs;
 }
 
 
-//new
+// BlueSync: UpdateDelayTimer triggers a discrete recalibration event
 u32 FruityHal::UpdateDelayTimer() 
 {
     CalDelay = 1;

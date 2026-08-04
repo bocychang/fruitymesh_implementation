@@ -170,7 +170,9 @@ void TimeManager::AddCorrection(u32 ticks)
     if (waitingForCorrection)
     {
         AddTicks(ticks);
-        GS->appTimerDs += (int(ticks / 3276.8)); //new update appTimerDS ticksPerSecond 32768
+        // BlueSync fix: Use integer arithmetic instead of float division (was: int(ticks / 3276.8))
+        // 32768 ticks = 1 second = 10 deciseconds, so ticks_to_ds = (ticks * 10) / 32768
+        GS->appTimerDs += (u32)((ticks * 10 + 16384) / 32768); // +16384 for rounding
         GS->caltick += ticks; //new
         this->waitingForCorrection = false;
         this->timeCorrectionReceived = true;
@@ -190,6 +192,37 @@ void TimeManager::ProcessTicks()
     timeSinceSyncTime += seconds;
 
     additionalTicks -= seconds * ticksPerSecond;
+
+    // =========================================================================
+    // BlueSync Algorithm: Drift Prediction (Discrete Adjustment)
+    // Instead of continuous adjustment, we apply drift correction at discrete
+    // intervals. This saves ~10x computation compared to per-tick correction.
+    // =========================================================================
+    if (driftCompensationEnabled && drift_ppm != 0 && seconds > 0)
+    {
+        timeSinceLastDriftCorrection += seconds;
+        if (timeSinceLastDriftCorrection >= DRIFT_CORRECTION_INTERVAL_S)
+        {
+            // Calculate correction: drift_ppm * elapsed_seconds * ticksPerSecond / 1000000
+            // Using int64_t to avoid overflow
+            i32 correction_ticks = (i32)(
+                ((int64_t)drift_ppm * (int64_t)timeSinceLastDriftCorrection * (int64_t)ticksPerSecond) / 1000000LL
+            );
+
+            // Apply correction: if local is faster (positive ppm), subtract ticks
+            if (correction_ticks > 0 && (u32)correction_ticks < additionalTicks) {
+                additionalTicks -= (u32)correction_ticks;
+            } else if (correction_ticks < 0) {
+                additionalTicks += (u32)(-correction_ticks);
+            }
+
+            totalDriftCorrectionTicks += (correction_ticks > 0) ? correction_ticks : -correction_ticks;
+            timeSinceLastDriftCorrection = 0;
+
+            logt("TSYNC", "BlueSync drift correction: %d ticks (drift=%d ppm, total=%u)",
+                 correction_ticks, drift_ppm, totalDriftCorrectionTicks);
+        }
+    }
 }
 
 
@@ -209,6 +242,32 @@ void TimeManager::HandleUpdateTimestampMessages(ConnPacketHeader const * packetH
             SetMasterTime(packet->timestampSec, 0, 0);
         }
     }
+}
+
+// =========================================================================
+// BlueSync: Drift management methods
+// =========================================================================
+void TimeManager::SetDriftEstimation(i32 ppm)
+{
+    this->drift_ppm = ppm;
+    this->driftCompensationEnabled = true;
+    this->timeSinceLastDriftCorrection = 0;
+    logt("TSYNC", "BlueSync drift estimation set: %d ppm", ppm);
+}
+
+i32 TimeManager::GetDriftPpm() const
+{
+    return drift_ppm;
+}
+
+bool TimeManager::IsDriftCompensationActive() const
+{
+    return driftCompensationEnabled;
+}
+
+u32 TimeManager::GetResyncIntervalDs() const
+{
+    return RESYNC_INTERVAL_DS;
 }
 
 void TimeManager::ConvertTimeToString(char* buffer, u16 bufferSize)

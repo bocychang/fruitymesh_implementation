@@ -87,6 +87,10 @@ class MeshConnection
         u32 correctionTicks = 0;
         TimePoint syncSendingOrdered;
 
+        // BlueSync: Per-connection drift estimation
+        DriftEstimation driftEstimation;
+        u32 syncCompletedCount = 0; // Number of successful sync completions
+
         //Enrolled nodes syncronization
         bool enrolledNodesSynced = false;
 

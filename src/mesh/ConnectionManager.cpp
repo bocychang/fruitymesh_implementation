@@ -50,6 +50,11 @@
 #include <CherrySim.h>
 #endif
 
+static bool IsGenerateLoadChunkAction(u8 actionType)
+{
+    return actionType == 5 || actionType == 30;
+}
+
 //When data is received, it is first processed until packets are available, once these have undergone some basic
 //checks, they are considered Messages that are then dispatched to the node and modules
 
@@ -520,7 +525,7 @@ ErrorType ConnectionManager::SendMeshMessageInternal(u8* data, u16 dataLength, b
         }
         else {
             /*  //new
-            if(outPacket->actionType==5 && receiverConn.GetPartnerId() != GS->node.parent)
+            if(IsGenerateLoadChunkAction(outPacket->actionType) && receiverConn.GetPartnerId() != GS->node.parent)
             {
                 trace("parent: %d partnerid: %d\n" EOL, GS->node.parent, receiverConn.GetPartnerId());//test
                 //err = ErrorType::INTERNAL;
@@ -613,7 +618,7 @@ ErrorTypeUnchecked ConnectionManager::SendModuleActionMessage(MessageType messag
     u32 packetgenerateTime = GS->delaytimer;
 
     //new
-    if (actionType == 5) //GENERATE_LOAD_CHUNK
+    if (IsGenerateLoadChunkAction(actionType))
     {
         outPacket->DirectionSet = false;
         outPacket->Currdirection = 0;
@@ -671,7 +676,7 @@ bool ConnectionManager::BroadcastMeshPacket(u8* data, u16 dataLength, bool relia
         if (conn.handles[i].IsHandshakeDone() == false) continue;
 
         //new
-        if(outPacket->actionType==5 && conn.handles[i].GetPartnerId() != GS->node.parent) continue;
+        if(IsGenerateLoadChunkAction(outPacket->actionType) && conn.handles[i].GetPartnerId() != GS->node.parent) continue;
 
         if (packetHeader->receiver == NODE_ID_ANYCAST_THEN_BROADCAST) {
             packetHeader->receiver = NODE_ID_BROADCAST;
@@ -886,7 +891,7 @@ void ConnectionManager::BroadcastMeshData(const BaseConnection* ignoreConnection
             if (conn.handles[i] && conn.handles[i].GetConnection() != ignoreConnection) {
 
                 //new There's no need to broadcast; just send the packet to the root.
-                if (outPacket->actionType == 5 && conn.handles[i].GetPartnerId() != GS->node.parent) continue; 
+                if (IsGenerateLoadChunkAction(outPacket->actionType) && conn.handles[i].GetPartnerId() != GS->node.parent) continue;
 
                 sendData->characteristicHandle = ((MeshConnection*)conn.handles[i].GetConnection())->partnerWriteCharacteristicHandle;
                 ((MeshConnection*)conn.handles[i].GetConnection())->SendData(sendData, data);
@@ -1735,6 +1740,22 @@ void ConnectionManager::TimerEventHandler(u16 passedTimeDs)
                     (u8*)&dataToSend,
                     sizeof(TimeSyncCorrection));
             }
+            // =================================================================
+            // BlueSync: Periodic re-sync for drift tracking
+            // Connections that completed sync (CORRECTION_SENT) are periodically
+            // reset to UNSYNCED to collect new timestamp pairs for drift estimation.
+            // =================================================================
+            else if (conn->timeSyncState == MeshConnection::TimeSyncState::CORRECTION_SENT)
+            {
+                // Check if enough time has passed for a re-sync
+                if (GS->timeManager.IsTimeCorrected() && 
+                    timeSinceLastTimeSyncIntervalDs >= GS->timeManager.GetResyncIntervalDs())
+                {
+                    conn->timeSyncState = MeshConnection::TimeSyncState::UNSYNCED;
+                    logt("TSYNC", "BlueSync periodic re-sync triggered for partner %u (sync #%u)",
+                         (u32)conn->partnerId, conn->syncCompletedCount);
+                }
+            }
         }
     }
 
@@ -1871,6 +1892,31 @@ void ConnectionManager::TimeSyncCorrectionReplyReceivedHandler(const TimeSyncCor
             else
             {
                 conn->timeSyncState = MeshConnection::TimeSyncState::CORRECTION_SENT;
+                conn->syncCompletedCount++;
+
+                // =============================================================
+                // BlueSync: Collect drift sample on each successful sync
+                // We use correctionTicks as a proxy for the timestamp pair.
+                // localTicks = ticks since boot (appTimerDs * 3277 approximation)
+                // remoteTicks = correctionTicks (represents the delay/offset)
+                // =============================================================
+                u32 localTicks = GS->appTimerDs * (ticksPerSecond / 10); // ds to ticks
+                u32 remoteTicks = localTicks + conn->correctionTicks;     // estimated remote
+                conn->driftEstimation.AddSample(localTicks, remoteTicks);
+
+                // Calculate drift after collecting enough samples (>= 2)
+                if (conn->syncCompletedCount >= 2)
+                {
+                    conn->driftEstimation.CalculateDrift();
+                    if (conn->driftEstimation.driftEstimated)
+                    {
+                        GS->timeManager.SetDriftEstimation(conn->driftEstimation.slope_ppm);
+                        logt("TSYNC", "BlueSync drift estimated: %d ppm (samples=%u, partner=%u)",
+                             conn->driftEstimation.slope_ppm,
+                             conn->driftEstimation.sampleCount,
+                             (u32)conn->partnerId);
+                    }
+                }
             }
         }
     }

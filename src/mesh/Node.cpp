@@ -55,6 +55,8 @@
 #include <ctime>
 #include <cmath>
 #include <cstdlib>
+#include <cstddef>
+#include <climits>
 
 #ifdef SIM_ENABLED
 #include <CherrySim.h>    //required for faking DFU
@@ -62,6 +64,7 @@
 
 //The number of connection attempts to one node before blacklisting this node for some time
 constexpr u8 connectAttemptsBeforeBlacklisting = 5;
+constexpr i32 historicalFastDecisionThreshold = 500;
 
 // The Service that is used for two nodes to communicate between each other
 // Fruity Mesh Service UUID 310bfe40-ed6b-11e3-a1be-0002a5d5c51b
@@ -109,6 +112,7 @@ static bool switchReporter = false; //default
 
 static bool generate_load = false; //default generate load  
 
+constexpr i8 historicalNeighborDefaultRssi = -100;
 
 Node::Node()
     : Module(ModuleId::NODE, "node")
@@ -125,6 +129,7 @@ void Node::Init()
 {
     //Load default configuration
     ResetToDefaultConfiguration();
+    InitializeHistoricalNeighborTable();
     isInit = true;
 }
 
@@ -225,6 +230,8 @@ void Node::ConfigurationLoadedHandler(u8* migratableConfig, u16 migratableConfig
     //Print configuration and start node
     logt("NODE", "Config loaded nodeId:%d, connLossCount:%u, networkId:%d", configuration.nodeId, connectionLossCounter, configuration.networkId);
 
+    LoadHistoricalNeighborTableFromStorage();
+
     //Register the mesh service in the GATT table
     InitializeMeshGattService();
 
@@ -258,6 +265,7 @@ void Node::ConfigurationLoadedHandler(u8* migratableConfig, u16 migratableConfig
         ChangeState(DiscoveryState::HIGH);
     }
 }
+
 
 void Node::InitializeMeshGattService()
 {
@@ -339,6 +347,9 @@ void Node::HandshakeDoneHandler(MeshConnection* connection, bool completedAsWinn
 {
     logt("HANDSHAKE", "############ Handshake done (asWinner:%u) ###############", completedAsWinner);
 
+    i8 lastKnownRssi = historicalNeighborDefaultRssi;
+    bool hasLastKnownRssi = false;
+
     StatusReporterModule* statusMod = (StatusReporterModule*)GS->node.GetModuleById(ModuleId::STATUS_REPORTER_MODULE);
     if(statusMod != nullptr){
         statusMod->SendLiveReport(LiveReportTypes::MESH_CONNECTED, 0, connection->partnerId, completedAsWinner);
@@ -351,6 +362,8 @@ void Node::HandshakeDoneHandler(MeshConnection* connection, bool completedAsWinn
     {
         joinMeBufferPacket* packet = &joinMePackets[i];
         if (packet->payload.sender == connection->partnerId) {
+            lastKnownRssi = packet->rssi;
+            hasLastKnownRssi = true;
             CheckedMemset(packet, 0x00, sizeof(joinMeBufferPacket));
         }
     }
@@ -427,6 +440,15 @@ void Node::HandshakeDoneHandler(MeshConnection* connection, bool completedAsWinn
 
     //Pass on the masterbit to someone if necessary
     HandOverMasterBitIfNecessary();
+
+    UpsertHistoricalNeighborEntry(
+        connection->partnerId,
+        completedAsWinner ? HistoricalNeighborRole::CHILD : HistoricalNeighborRole::PARENT,
+        hasLastKnownRssi ? lastKnownRssi : historicalNeighborDefaultRssi,
+        connection->hopsToSink,
+        true
+    );
+    PersistHistoricalNeighborTableIfNeeded(false);
 }
 
 MeshAccessAuthorization Node::CheckMeshAccessPacketAuthorization(BaseConnectionSendData * sendData, u8 const * data, FmKeyId fmKeyId, DataDirection direction)
@@ -862,7 +884,45 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     payloadLength, sizeof(GenerateLoadMixedMessage));
 
                 // 檢查是否為隨機比例模式（使用特殊 requestHandle=0xFC）
-                if (packet->requestHandle == 0xFC && payloadLength >= sizeof(GenerateLoadRandomRatioMessage)) {
+                if (packet->requestHandle == 0xFB && payloadLength >= sizeof(GenerateLoadMediumMessage)) {
+                    GenerateLoadMediumMessage const * message = (GenerateLoadMediumMessage const *)packet->data;
+                    u8 multiplier = message->requestHandle;
+                    if (multiplier == 0) multiplier = 1;
+
+                    generateLoadTarget = message->target;
+                    generateLoadPayloadSize = message->size;
+                    generateLoadMessagesLeft = message->amount * multiplier;
+                    generateLoadTimeBetweenMessagesDs = message->timeBetweenMessagesDs;
+                    generateLoadRequestHandle = 0;
+                    generateLoadPriority = 2;
+                    generateLoadWithPriorityFlag = false;
+                    generateLoadMediumMode = true;
+                    generateLoadMixedMode = false;
+                    generateLoadRandomRatioMode = false;
+
+                    generateLoadTotalMessages = message->amount * multiplier;
+                    generateLoadSentCount = 0;
+                    generateLoadRecordingStarted = false;
+                    generateLoadHighSent = 0;
+                    generateLoadLowSent = 0;
+                    generateLoadHighActualSent = 0;
+                    generateLoadLowActualSent = 0;
+
+                    GS->CollsndCount = 0;
+                    GS->MultipleCount = 0;
+                    GS->MultipleUnit = multiplier;
+
+                    trace("DEBUG: multi_generate_load_medium - MultipleUnit=%u, amount=%u, requestHandle=%u" EOL,
+                        GS->MultipleUnit, message->amount, multiplier);
+
+                    logt("NODE", "Generating MEDIUM load. Target: %u size: %u amount: %u interval: %u requestHandle: %u",
+                        message->target,
+                        message->size,
+                        message->amount * multiplier,
+                        message->timeBetweenMessagesDs,
+                        multiplier);
+                }
+                else if (packet->requestHandle == 0xFC && payloadLength >= sizeof(GenerateLoadRandomRatioMessage)) {
                     // 隨機比例模式
                     GenerateLoadRandomRatioMessage const * message = (GenerateLoadRandomRatioMessage const *)packet->data;
                     generateLoadTarget = message->target;
@@ -875,6 +935,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     // 設定隨機比例模式參數
                     generateLoadRandomRatioMode = true;
                     generateLoadWithPriorityFlag = true;
+                    generateLoadMediumMode = false;
                     generateLoadMixedMode = false; // 清除混合交錯模式
                     generateLoadRandomHighPercentage = message->highPercentage;
                     
@@ -925,6 +986,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     // 設定混合模式參數
                     generateLoadMixedMode = true;
                     generateLoadWithPriorityFlag = true;
+                    generateLoadMediumMode = false;
                     generateLoadHighTarget = message->highAmount * multiplier;  // 乘以 multiplier
                     generateLoadLowTarget = message->lowAmount * multiplier;    // 乘以 multiplier
                     generateLoadHighSent = 0;
@@ -964,6 +1026,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     generateLoadWithPriorityFlag = true; // 设置标志
                     generateLoadMixedMode = false; // 清除混合模式
                     generateLoadRequestHandle = 0;
+                    generateLoadMediumMode = false;
 
                     GS->CollsndCount = 0;
                     GS->MultipleCount = 0;
@@ -988,6 +1051,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                     generateLoadMessagesLeft = message->amount * packet->requestHandle;
                     generateLoadTimeBetweenMessagesDs = message->timeBetweenMessagesDs;
                     generateLoadPriority = 3; // Default to LOW priority
+                    generateLoadMediumMode = false;
                     generateLoadWithPriorityFlag = false; // 清除标志
                     generateLoadMixedMode = false; // 清除混合模式
                     generateLoadRequestHandle = 0;
@@ -1030,7 +1094,8 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 );
             }
 
-            else if (packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK) {
+            else if (packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK
+                || packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_MEDIUM_CHUNK) {
                 u8 const * payload = packet->data;
                 bool payloadCorrect = true;
                 const u8 payloadLength = sendData->dataLength.GetRaw() - SIZEOF_CONN_PACKET_MODULE;
@@ -1040,8 +1105,9 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 u32 startIdx = 0;
                 u32 receivedSeqNum = 0;
                 bool hasSeqNum = false;
+                const bool isMediumChunk = packet->actionType == (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_MEDIUM_CHUNK;
 
-                if (payloadLength > 0 && (payload[0] & 0xF0) == generateLoadPriorityMarker) {
+                if (!isMediumChunk && payloadLength > 0 && (payload[0] & 0xF0) == generateLoadPriorityMarker) {
                     hasPriorityMarker = true;
                     receivedPriority = payload[0] & 0x0F;
                     startIdx = 1;
@@ -1119,8 +1185,14 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 if (generateLoadSinkRecordingStarted[packetHeader->sender - 1]) {
                      u32 maxRcvCount = generateLoadExpectedPerSender / 2;
                     
+                    // 過濾掉50%邊界之前的延遲到達封包（防止重傳的舊封包污染統計）
+                    // 只有 seqNum > threshold 的封包才屬於後50%的記錄窗口
+                    u32 seqThreshold = generateLoadExpectedPerSender / 2;
+                    if (hasSeqNum && receivedSeqNum <= seqThreshold) {
+                        // 這是50%邊界之前的延遲到達封包，跳過不計入統計
+                    }
                     // 新增：分别统计 high/low priority
-                     if (rcvCountArray[packetHeader->sender - 1] < maxRcvCount) {
+                    else if (rcvCountArray[packetHeader->sender - 1] < maxRcvCount) {
                         avgDelay[packetHeader->sender - 1] += packetDelay;
                         rcvCountArray[packetHeader->sender - 1] += 1;
                         GS->rcvCount += 1; // 累加全局接收计数
@@ -1139,7 +1211,7 @@ void Node::MeshMessageReceivedHandler(BaseConnection* connection, BaseConnection
                 }
 
 
-                for (u32 i = 0; i < payloadLength; i++)
+                for (u32 i = startIdx; i < payloadLength; i++)
                 {
                     if (payload[i] != generateLoadMagicNumber)
                     {
@@ -2648,6 +2720,16 @@ Node::DecisionStruct Node::DetermineBestClusterAvailable(void)
                     bestClusterAsMaster->attemptsToConnect++;
                 }
             }
+            else {
+                UpsertHistoricalNeighborEntry(
+                    bestClusterAsMaster->payload.sender,
+                    HistoricalNeighborRole::CHILD,
+                    bestClusterAsMaster->rssi,
+                    bestClusterAsMaster->payload.hopsToSink,
+                    false
+                );
+                PersistHistoricalNeighborTableIfNeeded(false);
+            }
 
             result.result = DecisionResult::CONNECT_AS_MASTER;
             result.preferredPartner = bestClusterAsMaster->payload.sender;
@@ -2732,6 +2814,16 @@ Node::DecisionStruct Node::DetermineBestClusterAvailable(void)
                 if (err == ErrorType::SUCCESS) {
                     bestClusterAsMaster->lastConnectAttemptDs = GS->appTimerDs;
                     if(bestClusterAsMaster->attemptsToConnect <= 20) bestClusterAsMaster->attemptsToConnect++;
+                }
+                else {
+                    UpsertHistoricalNeighborEntry(
+                        bestClusterAsMaster->payload.sender,
+                        HistoricalNeighborRole::CHILD,
+                        bestClusterAsMaster->rssi,
+                        bestClusterAsMaster->payload.hopsToSink,
+                        false
+                    );
+                    PersistHistoricalNeighborTableIfNeeded(false);
                 }
 
                 result.result = DecisionResult::CONNECT_AS_MASTER;
@@ -2871,6 +2963,10 @@ u32 Node::CalculateClusterScoreAsMaster(const joinMeBufferPacket& packet) const
     //TODO: RSSI should be factored into the score as well, maybe battery runtime, device type, etc...
     u32 score = (u32)(packet.payload.freeMeshInConnections) * 10000 + (u32)(packet.payload.freeMeshOutConnections) * 100 + rssiScore;
 
+    const i32 historicalBonus = GetHistoricalRankingBonus(packet);
+    const i32 adjustedScore = (i32)score + historicalBonus;
+    score = adjustedScore > 0 ? (u32)adjustedScore : 0;
+
     return ModifyScoreBasedOnPreferredPartners(score, packet.payload.sender);
 }
 
@@ -2915,6 +3011,10 @@ u32 Node::CalculateClusterScoreAsSlave(const joinMeBufferPacket& packet) const
         score = 100000;
     }
     score += (u32)(packet.payload.clusterSize) * 10000 + (u32)(packet.payload.freeMeshOutConnections) * 100 + rssiScore;
+
+    const i32 historicalBonus = GetHistoricalRankingBonus(packet);
+    const i32 adjustedScore = (i32)score + historicalBonus;
+    score = adjustedScore > 0 ? (u32)adjustedScore : 0;
 
     // //Choose the one with the biggest cluster size, if there are more, prefer the most outConnections
     // u32 score = (u32)(packet.payload.clusterSize) * 10000 + (u32)(packet.payload.freeMeshOutConnections) * 100 + rssiScore;
@@ -3020,6 +3120,17 @@ void Node::GapAdvertisementMessageHandler(const FruityHal::GapAdvertisementRepor
                 targetBuffer->receivedTimeDs = GS->appTimerDs;
 
                 targetBuffer->payload = packet->payload;
+
+                // Fast path: if historical data strongly favors this candidate,
+                // trigger the decision window immediately instead of waiting for the normal cadence.
+                const i32 historicalBonus = GetHistoricalRankingBonus(*targetBuffer);
+                if (historicalBonus >= historicalFastDecisionThreshold)
+                {
+                    noNodesFoundCounter = 0;
+                    lastDecisionTimeDs = (GS->appTimerDs > Conf::maxTimeUntilDecisionDs)
+                        ? (GS->appTimerDs - Conf::maxTimeUntilDecisionDs)
+                        : 0;
+                }
             }
         }
     }
@@ -3259,6 +3370,13 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             };
             TerminalCommandHandlerReturnType result = this->TerminalCommandHandler(args, 9);
         }
+        else if (strcmp(cmd[3], "sync_multi_generate_load_medium") == 0)
+        {
+            const char* args[] = {
+                "action", cmd[1], "node", "multi_generate_load_medium", cmd[4], cmd[5], cmd[6], cmd[7]
+            };
+            TerminalCommandHandlerReturnType result = this->TerminalCommandHandler(args, 8);
+        }
         else // Default: multi_generate_load
         {
             const char* args[] = {
@@ -3298,6 +3416,10 @@ void Node::TimerEventHandler(u16 passedTimeDs)
         //trace("GS->caltick : %d",GS->caltick);
         trace("caltick : %u" EOL, GS->caltick);
         trace("timesynce : %u" EOL, GS->inittimeSinceSyncTime);
+        // BlueSync: Show drift estimation status
+        trace("BlueSync drift: %d ppm, active: %u" EOL,
+              GS->timeManager.GetDriftPpm(),
+              GS->timeManager.IsDriftCompensationActive() ? 1 : 0);
     }
     
 
@@ -3331,6 +3453,7 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             );
         }
     }
+     PersistHistoricalNeighborTableIfNeeded(false);
 
     currentStateTimeoutDs -= passedTimeDs;
     clusterSizeTransitionTimeoutDs -= passedTimeDs;
@@ -3681,6 +3804,10 @@ void Node::TimerEventHandler(u16 passedTimeDs)
                 // }
             }
 
+            const u8 generateLoadChunkAction = generateLoadMediumMode
+                ? (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_MEDIUM_CHUNK
+                : (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK;
+
             //new
             // if(GS->MultipleUnit!=0){
             if(GS->MultipleUnit==0){
@@ -3688,7 +3815,7 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             SendModuleActionMessage(
                 MessageType::MODULE_TRIGGER_ACTION,
                 generateLoadTarget,
-                (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK,
+                generateLoadChunkAction,
                 generateLoadRequestHandle,
                 payloadBuffer,
                 generateLoadPayloadSize,
@@ -3700,7 +3827,7 @@ void Node::TimerEventHandler(u16 passedTimeDs)
             SendModuleActionMessage(
                 MessageType::MODULE_TRIGGER_ACTION,
                 generateLoadTarget,
-                (u8)NodeModuleTriggerActionMessages::GENERATE_LOAD_CHUNK,
+                generateLoadChunkAction,
                 generateLoadRequestHandle,
                 payloadBuffer,
                 generateLoadPayloadSize,
@@ -3725,6 +3852,259 @@ void Node::KeepHighDiscoveryActive()
     } else {
         ChangeState(DiscoveryState::HIGH);
     }
+}
+
+void Node::InitializeHistoricalNeighborTable()
+{
+    CheckedMemset(&historicalNeighborTable, 0, sizeof(historicalNeighborTable));
+    historicalNeighborTable.version = HISTORICAL_NEIGHBOR_CACHE_VERSION;
+    historicalNeighborTable.entryCount = 0;
+    historicalNeighborDirty = false;
+    historicalNeighborPersistInFlight = false;
+    historicalNeighborLastPersistAttemptDs = 0;
+}
+
+void Node::LoadHistoricalNeighborTableFromStorage()
+{
+    InitializeHistoricalNeighborTable();
+
+    if (!GS->config.enableRecordStorage)
+    {
+        return;
+    }
+
+    const SizedData data = GS->recordStorage.GetRecordData(HISTORICAL_NEIGHBOR_RECORD_ID);
+    if (data.data == nullptr || data.length != sizeof(HistoricalNeighborTable))
+    {
+        return;
+    }
+
+    HistoricalNeighborTable loaded = {};
+    CheckedMemcpy(&loaded, data.data, sizeof(HistoricalNeighborTable));
+
+    if (loaded.version != HISTORICAL_NEIGHBOR_CACHE_VERSION)
+    {
+        return;
+    }
+
+    if (loaded.entryCount > 3)
+    {
+        return;
+    }
+
+    for (u32 i = 0; i < 3; i++)
+    {
+        if (loaded.entries[i].nodeId == 0)
+        {
+            continue;
+        }
+
+        if (!IsHistoricalNeighborEntryChecksumValid(loaded.entries[i]))
+        {
+            return;
+        }
+    }
+
+    historicalNeighborTable = loaded;
+    historicalNeighborTable.entryCount = CountHistoricalNeighborEntries(historicalNeighborTable);
+    logt("NODE", "Loaded %u historical neighbors from NVM", historicalNeighborTable.entryCount);
+}
+
+u8 Node::CountHistoricalNeighborEntries(const HistoricalNeighborTable& table)
+{
+    u8 count = 0;
+    for (u32 i = 0; i < 3; i++)
+    {
+        if (table.entries[i].nodeId != 0)
+        {
+            count++;
+        }
+    }
+    return count;
+}
+
+u32 Node::ComputeHistoricalNeighborEntryChecksum(const HistoricalNeighborEntry& entry) const
+{
+    return Utility::CalculateCrc32((const u8*)&entry, offsetof(HistoricalNeighborEntry, checksum));
+}
+
+bool Node::IsHistoricalNeighborEntryChecksumValid(const HistoricalNeighborEntry& entry) const
+{
+    return entry.checksum == ComputeHistoricalNeighborEntryChecksum(entry);
+}
+
+bool Node::IsHistoricalNeighborEntryValidForRanking(const HistoricalNeighborEntry& entry) const
+{
+    if (entry.nodeId == 0) return false;
+    if (entry.validFlag == 0) return false;
+    if (!IsHistoricalNeighborEntryChecksumValid(entry)) return false;
+
+    const u32 ageDs = GS->appTimerDs - entry.lastValidTimeDs;
+    if (ageDs > HISTORICAL_NEIGHBOR_CACHE_TTL_DS) return false;
+    if (entry.failureCount >= HISTORICAL_NEIGHBOR_FAIL_THRESHOLD) return false;
+
+    return true;
+}
+
+HistoricalNeighborEntry* Node::FindHistoricalNeighborEntry(NodeId nodeId)
+{
+    for (u32 i = 0; i < 3; i++)
+    {
+        if (historicalNeighborTable.entries[i].nodeId == nodeId)
+        {
+            return &historicalNeighborTable.entries[i];
+        }
+    }
+    return nullptr;
+}
+
+const HistoricalNeighborEntry* Node::FindHistoricalNeighborEntry(NodeId nodeId) const
+{
+    for (u32 i = 0; i < 3; i++)
+    {
+        if (historicalNeighborTable.entries[i].nodeId == nodeId)
+        {
+            return &historicalNeighborTable.entries[i];
+        }
+    }
+    return nullptr;
+}
+
+void Node::UpsertHistoricalNeighborEntry(NodeId nodeId, HistoricalNeighborRole role, i8 rssi, i16 hopsToSink, bool success)
+{
+    if (nodeId == 0)
+    {
+        return;
+    }
+
+    HistoricalNeighborEntry* entry = FindHistoricalNeighborEntry(nodeId);
+    if (entry == nullptr)
+    {
+        for (u32 i = 0; i < 3; i++)
+        {
+            if (historicalNeighborTable.entries[i].nodeId == 0)
+            {
+                entry = &historicalNeighborTable.entries[i];
+                break;
+            }
+        }
+    }
+
+    if (entry == nullptr)
+    {
+        // Replace the weakest entry if table is full.
+        u32 weakestIndex = 0;
+        i32 weakestScore = INT32_MAX;
+        for (u32 i = 0; i < 3; i++)
+        {
+            const HistoricalNeighborEntry& candidate = historicalNeighborTable.entries[i];
+            const i32 score = (i32)candidate.successCount - (i32)(candidate.failureCount * 2);
+            if (score < weakestScore)
+            {
+                weakestScore = score;
+                weakestIndex = i;
+            }
+        }
+        entry = &historicalNeighborTable.entries[weakestIndex];
+    }
+
+    const bool isNewEntry = entry->nodeId != nodeId;
+    if (isNewEntry)
+    {
+        CheckedMemset(entry, 0, sizeof(HistoricalNeighborEntry));
+        entry->nodeId = nodeId;
+        entry->avgRSSI = rssi;
+    }
+    else
+    {
+        const i16 smoothed = (i16)entry->avgRSSI * 3 + (i16)rssi;
+        entry->avgRSSI = (i8)(smoothed / 4);
+    }
+
+    entry->lastRole = (u8)role;
+    entry->lastRSSI = rssi;
+    entry->hopsToSink = hopsToSink;
+
+    if (success)
+    {
+        if (entry->successCount < UINT8_MAX) entry->successCount++;
+        entry->failureCount = 0;
+        entry->lastValidTimeDs = GS->appTimerDs;
+        entry->validFlag = 1;
+    }
+    else
+    {
+        if (entry->failureCount < UINT8_MAX) entry->failureCount++;
+        if (entry->failureCount >= HISTORICAL_NEIGHBOR_FAIL_THRESHOLD)
+        {
+            entry->validFlag = 0;
+        }
+    }
+
+    entry->checksum = ComputeHistoricalNeighborEntryChecksum(*entry);
+    historicalNeighborTable.entryCount = CountHistoricalNeighborEntries(historicalNeighborTable);
+    historicalNeighborDirty = true;
+}
+
+void Node::PersistHistoricalNeighborTableIfNeeded(bool force)
+{
+    if (!historicalNeighborDirty) return;
+    if (!GS->config.enableRecordStorage) return;
+    if (historicalNeighborPersistInFlight) return;
+
+    if (!force)
+    {
+        const u32 elapsed = GS->appTimerDs - historicalNeighborLastPersistAttemptDs;
+        if (elapsed < HISTORICAL_NEIGHBOR_MIN_PERSIST_INTERVAL_DS)
+        {
+            return;
+        }
+    }
+
+    historicalNeighborLastPersistAttemptDs = GS->appTimerDs;
+    RecordStorageResultCode result = GS->recordStorage.SaveRecord(
+        HISTORICAL_NEIGHBOR_RECORD_ID,
+        (u8*)&historicalNeighborTable,
+        sizeof(historicalNeighborTable),
+        this,
+        (u32)NodeSaveActions::HISTORICAL_NEIGHBOR_CACHE
+    );
+
+    if (result == RecordStorageResultCode::SUCCESS)
+    {
+        historicalNeighborPersistInFlight = true;
+        historicalNeighborDirty = false;
+    }
+}
+
+i32 Node::GetHistoricalRankingBonus(const joinMeBufferPacket& packet) const
+{
+    const HistoricalNeighborEntry* entry = FindHistoricalNeighborEntry(packet.payload.sender);
+    if (entry == nullptr) return 0;
+    if (!IsHistoricalNeighborEntryValidForRanking(*entry)) return 0;
+
+    i32 bonus = 0;
+    bonus += (i32)entry->successCount * 200;
+    bonus -= (i32)entry->failureCount * 300;
+    bonus += ((i32)entry->avgRSSI + 100) * 8;
+
+    if (entry->hopsToSink >= 0)
+    {
+        bonus -= (i32)entry->hopsToSink * 120;
+    }
+
+    if ((HistoricalNeighborRole)entry->lastRole == HistoricalNeighborRole::PARENT)
+    {
+        bonus += 250;
+    }
+
+    // Small consistency bonus if current RSSI is not much worse than historical RSSI.
+    if (packet.rssi >= entry->lastRSSI - 10)
+    {
+        bonus += 80;
+    }
+
+    return bonus;
 }
 
 /*
@@ -4022,6 +4402,14 @@ void Node::RecordStorageEventHandler(u16 recordId, RecordStorageResultCode resul
     {
         DynamicGroupSaveData* dgsd = (DynamicGroupSaveData*)userData;
         SendGroupResponse(dgsd->receiver, (NodeModuleActionResponseMessages)userType, dgsd->requestHandle, dgsd->group, resultCode);
+    }
+    else if (userType == (u32)NodeSaveActions::HISTORICAL_NEIGHBOR_CACHE)
+    {
+        historicalNeighborPersistInFlight = false;
+        if (resultCode != RecordStorageResultCode::SUCCESS)
+        {
+            historicalNeighborDirty = true;
+        }
     }
 }
 
@@ -4383,6 +4771,82 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
                 return TerminalCommandHandlerReturnType::SUCCESS;
             }
 
+            if (commandArgsSize > 7 && TERMARGS(3, "sync_multi_generate_load_medium"))
+            {
+                // action <sinkNodeId> node sync_multi_generate_load_medium <size> <repeats> <intervalDs> {requestHandle} <delayTime>
+                cmd[0] = commandArgs[0];
+                cmd[1] = commandArgs[1];
+                cmd[2] = commandArgs[2];
+                cmd[3] = commandArgs[3];
+                cmd[4] = commandArgs[4];
+                cmd[5] = commandArgs[5];
+                cmd[6] = commandArgs[6];
+
+                if (commandArgsSize > 8) {
+                    cmd[7] = commandArgs[7];
+                    delayTime = Utility::TerminalArgumentToNodeId(commandArgs[8]);
+                } else {
+                    cmd[7] = "1";
+                    delayTime = Utility::TerminalArgumentToNodeId(commandArgs[7]);
+                }
+
+                ssettime = 30;
+                return TerminalCommandHandlerReturnType::SUCCESS;
+            }
+
+            if (commandArgsSize > 6 && TERMARGS(3, "multi_generate_load_medium"))
+            {
+                // action <sinkNodeId> node multi_generate_load_medium <size> <repeats> <intervalDs> {requestHandle}
+                GenerateLoadMediumMessage gltm;
+                CheckedMemset(&gltm, 0, sizeof(GenerateLoadMediumMessage));
+                gltm.target = destinationNode;
+                gltm.size = Utility::StringToU8(commandArgs[4]);
+                gltm.amount = Utility::StringToU16(commandArgs[5]);
+                gltm.timeBetweenMessagesDs = Utility::StringToU8(commandArgs[6]);
+
+                const u8 requestHandle = commandArgsSize > 7 ? Utility::StringToU8(commandArgs[7]) : 1;
+                gltm.requestHandle = requestHandle == 0 ? 1 : requestHandle;
+
+                GS->MultipleUnit = gltm.requestHandle;
+                GS->sndCount = gltm.amount * (TOTAL_NODE_NUM - 1) * gltm.requestHandle;
+                GS->rcvCount = 0;
+
+                for (int i = 0; i < TOTAL_NODE_NUM; i++)
+                {
+                    MultipleCountArray[i] = 0;
+                    CollsndCountArray[i] = 0;
+                    avgDelay[i] = 0;
+                    rcvCountArray[i] = 0;
+                    avgDelayHighPrio[i] = 0;
+                    avgDelayLowPrio[i] = 0;
+                    rcvCountHighPrio[i] = 0;
+                    rcvCountLowPrio[i] = 0;
+                    generateLoadReceivedPerSender[i] = 0;
+                    generateLoadSinkRecordingStarted[i] = false;
+                }
+
+                generateLoadExpectedPerSender = gltm.amount * gltm.requestHandle;
+
+                trace("Starting MEDIUM load: total=%u, interval=%uds, multiplier=%u" EOL,
+                    gltm.amount, gltm.timeBetweenMessagesDs, gltm.requestHandle);
+
+                for (int j = 1; j <= TOTAL_NODE_NUM; j++)
+                {
+                    if (j != destinationNode) {
+                        SendModuleActionMessage(
+                            MessageType::MODULE_TRIGGER_ACTION,
+                            j,
+                            (u8)NodeModuleTriggerActionMessages::START_GENERATE_LOAD,
+                            0xFB,
+                            (u8*)&gltm,
+                            sizeof(gltm),
+                            false
+                        );
+                    }
+                }
+                return TerminalCommandHandlerReturnType::SUCCESS;
+            }
+
             //new command: let many nodes generate load
             if (commandArgsSize > 4 && TERMARGS(3, "multi_generate_load"))
             {
@@ -4734,13 +5198,37 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
                 //  0     1    2      3
                 //action this node result
                 u32 avg = 0;
+                const u32 activeNodeCount = (TOTAL_NODE_NUM > 1) ? (TOTAL_NODE_NUM - 1) : 1;
+                const u32 expectedSendPerNode = GS->sndCount / activeNodeCount;
+                bool hasCollectedTransportStats = (GS->CollsndCount != 0 || GS->MultipleCount != 0);
+
+                if (!hasCollectedTransportStats)
+                {
+                    for (int i = 0; i < TOTAL_NODE_NUM; i++)
+                    {
+                        if (CollsndCountArray[i] != 0 || MultipleCountArray[i] != 0)
+                        {
+                            hasCollectedTransportStats = true;
+                            break;
+                        }
+                    }
+                }
+
                 GS->rcvCount = 0;
                 for (int i = 0; i < TOTAL_NODE_NUM; i++)
                 {
                     if ((i+1) != destinationNode) { //new
                         u32 temp;
                         u32 sendcount=0;
-                        sendcount = (CollsndCountArray[i]+(GS->MultipleUnit*MultipleCountArray[i]));
+                        sendcount = (CollsndCountArray[i] + (GS->MultipleUnit * MultipleCountArray[i]));
+
+                        // If no sender-side transport counters were collected yet,
+                        // fall back to configured logical send amount per sender.
+                        if (!hasCollectedTransportStats && sendcount == 0)
+                        {
+                            sendcount = expectedSendPerNode;
+                        }
+
                         if (rcvCountArray[i] == 0)
                             temp = 0;
                         else
@@ -4757,7 +5245,15 @@ TerminalCommandHandlerReturnType Node::TerminalCommandHandler(const char* comman
                // trace("Avg delay of all nodes = %u ms" EOL,  avg / (TOTAL_NODE_NUM - 1));
                 trace("MultipleCount : %u , MultipleUnit : %u , CollsndCount : %u ," EOL, GS->MultipleCount, GS->MultipleUnit, GS->CollsndCount);
                 trace("Avg delay of all nodes = %u ms" EOL,  avg / (TOTAL_NODE_NUM - 1));
-                trace("COL send count = %u, send count = %u, rcv count = %u" EOL, GS->CollsndCount+(GS->MultipleUnit*GS->MultipleCount), GS->sndCount, GS->rcvCount);
+                const u32 totalSendForPrint = hasCollectedTransportStats
+                    ? (GS->CollsndCount + (GS->MultipleUnit * GS->MultipleCount))
+                    : GS->sndCount;
+                trace("COL send count = %u, send count = %u, rcv count = %u" EOL, totalSendForPrint, GS->sndCount, GS->rcvCount);
+                if (!hasCollectedTransportStats)
+                {
+                    trace("INFO: sender transport stats not collected yet, using configured send count fallback." EOL);
+                    trace("INFO: run 'action %u node snd' before result to print actual transport send counters." EOL, destinationNode);
+                }
                 GS->rcvCount=0;
                 for (int i = 0; i < TOTAL_NODE_NUM ; i++) //  for (int i = 0; i < TOTAL_NODE_NUM - 1; i++)
                 {

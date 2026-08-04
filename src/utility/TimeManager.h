@@ -32,6 +32,77 @@
 #include "FmTypes.h"
 constexpr static u32 ticksPerSecond = 32768; // The amount of ticks it takes for one second to pass. Platform dependent!
 
+// ============================================================================
+// BlueSync Algorithm: Linear Drift Model (T_master = slope * T_local + offset)
+// Collects timestamp pairs during sync events and estimates clock drift via
+// linear regression. This allows predicting remote time without re-syncing.
+// ============================================================================
+struct DriftEstimation {
+    static constexpr u8 MAX_SAMPLES = 8;
+
+    struct TimePair {
+        u32 localTicks;   // Local RTC ticks at sync event
+        u32 remoteTicks;  // Remote node's ticks from TimeSyncInitial
+    };
+
+    TimePair samples[MAX_SAMPLES];
+    u8 sampleCount = 0;
+    u8 sampleIndex = 0; // circular buffer index
+
+    // Linear regression results (fixed-point: slope is scaled by 1000000)
+    i32 slope_ppm = 0;   // drift rate in parts-per-million (0 = no drift)
+    i32 offset_ticks = 0; // offset in ticks
+    bool driftEstimated = false;
+
+    void AddSample(u32 local, u32 remote)
+    {
+        samples[sampleIndex] = {local, remote};
+        sampleIndex = (sampleIndex + 1) % MAX_SAMPLES;
+        if (sampleCount < MAX_SAMPLES) sampleCount++;
+    }
+
+    // Simple two-point drift estimation (uses oldest and newest sample)
+    // Returns drift in ppm: positive = local clock is faster
+    void CalculateDrift()
+    {
+        if (sampleCount < 2) {
+            driftEstimated = false;
+            return;
+        }
+
+        // Get oldest and newest samples
+        u8 oldestIdx = (sampleCount < MAX_SAMPLES) ? 0 : sampleIndex;
+        u8 newestIdx = (sampleIndex == 0) ? (MAX_SAMPLES - 1) : (sampleIndex - 1);
+
+        u32 localDelta = samples[newestIdx].localTicks - samples[oldestIdx].localTicks;
+        u32 remoteDelta = samples[newestIdx].remoteTicks - samples[oldestIdx].remoteTicks;
+
+        if (localDelta == 0 || remoteDelta == 0) {
+            driftEstimated = false;
+            return;
+        }
+
+        // slope_ppm = ((localDelta - remoteDelta) * 1000000) / remoteDelta
+        // Positive means local is faster, negative means local is slower
+        int64_t diff = (int64_t)localDelta - (int64_t)remoteDelta;
+        slope_ppm = (i32)((diff * 1000000LL) / (int64_t)remoteDelta);
+
+        offset_ticks = (i32)(samples[newestIdx].remoteTicks -
+                             samples[newestIdx].localTicks);
+
+        driftEstimated = true;
+    }
+
+    void Reset()
+    {
+        sampleCount = 0;
+        sampleIndex = 0;
+        slope_ppm = 0;
+        offset_ticks = 0;
+        driftEstimated = false;
+    }
+};
+
 class TimePoint {
 private:
     u32 unixTime;
@@ -79,6 +150,14 @@ private:
 
     TimeSyncedListener* timeSyncedListener = nullptr;
 
+    // BlueSync: Drift Prediction — compensate clock drift between sync events
+    static constexpr u32 DRIFT_CORRECTION_INTERVAL_S = 10; // Apply drift correction every 10 seconds
+    static constexpr u32 RESYNC_INTERVAL_DS = 600;          // Re-sync connections every 60 seconds (600 ds)
+    i32 drift_ppm = 0;                    // Estimated drift in ppm from DriftEstimation
+    bool driftCompensationEnabled = false; // Enable after first successful drift estimation
+    u32 timeSinceLastDriftCorrection = 0;  // Seconds since last drift correction
+    u32 totalDriftCorrectionTicks = 0;     // Accumulated drift correction ticks for logging
+
 public:
     TimeManager();
 
@@ -116,6 +195,12 @@ public:
     void AddCorrection(u32 ticks);
 
     void ProcessTicks();
+
+    // BlueSync: Drift management methods
+    void SetDriftEstimation(i32 ppm);     // Set drift rate from DriftEstimation calculation
+    i32  GetDriftPpm() const;             // Get current drift rate
+    bool IsDriftCompensationActive() const;
+    u32  GetResyncIntervalDs() const;     // Get recommended re-sync interval
     
     void HandleUpdateTimestampMessages(ConnPacketHeader const * packetHeader, MessageLength dataLength);
 

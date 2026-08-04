@@ -115,6 +115,9 @@ class GlobalState
         u32 inittimeSinceSyncTime =0; // new test use to add tick(ms) ; 
         u32 caltime=0; // new Rtc
         u32 caltick=0; // new rtc 調整用
+        // BlueSync Discrete Adjustment: base values to avoid repeated full recalculation
+        u32 syncBaseDelaytimer = 0; // delaytimer value at last calibration point
+        u32 syncBaseRtcMs = 0;     // RTC ms value at last calibration point
         TimeManager timeManager;
 
         u32 amountOfRemovedConnections = 0;
